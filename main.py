@@ -136,7 +136,7 @@ UNIT_CATEGORIES = {
 
     "Temperature": ("°C", "°F", "K"),
 
-    "Pressure": {
+    "Pressure": { 
         "Pa": 1,
         "kPa": 1000,
         "MPa": 1000000,
@@ -1073,9 +1073,7 @@ class CalculatorApp(App):
             chip = KeyButton(name, "pill", font_size="14sp")
             chip.size_hint = (None, None)
             chip.height = dp(34)
-            # Rough width estimate from the label length — avoids
-            # relying on texture_size, which may not have been
-            # computed yet at this point in widget construction.
+           
             chip.width = dp(20) + len(name) * dp(8)
             chip.bind(on_release=lambda inst, n=name: self.select_category(n))
             self._category_chips[name] = chip
@@ -1100,7 +1098,7 @@ class CalculatorApp(App):
                         height=dp(76), spacing=dp(4))
 
         spinner = Spinner(
-            text="", values=[],
+            text="", values=[],  
             size_hint=(None, None), size=(dp(170), dp(28)),
             background_normal="", background_down="",
             background_color=(0, 0, 0, 0),
@@ -1116,7 +1114,7 @@ class CalculatorApp(App):
         value_box = BoxLayout(size_hint_y=None, height=dp(48),
                               padding=[dp(10), 0, dp(10), 0])
         if is_from:
-            # Only the editable field gets the highlighted background.
+    
             add_rounded_bg(value_box, (0.07, 0.19, 0.17, 1), dp(8))
         value_box.add_widget(value_label)
 
