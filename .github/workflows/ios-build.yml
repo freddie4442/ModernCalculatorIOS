@@ -70,6 +70,44 @@ jobs:
           rsync -a --delete \
             "$RUNNER_TEMP/ModernCalculatorIOSApp/" \
             "$GITHUB_WORKSPACE/ModernCalculatorIOS-ios/YourApp/"
+      
+      - name: Build iOS Simulator app
+        shell: bash
+        run: |
+          PROJECT_PATH="$(find "$GITHUB_WORKSPACE/ModernCalculatorIOS-ios" -maxdepth 2 -name "*.xcodeproj" -print -quit)"
+
+          if [ -z "$PROJECT_PATH" ]; then
+            echo "Xcode project not found"
+            exit 1
+          fi
+
+          PROJECT_INFO="$RUNNER_TEMP/xcode-project-info.json"
+
+          xcodebuild -list -json -project "$PROJECT_PATH" > "$PROJECT_INFO"
+
+          SCHEME="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["project"]["schemes"][0])' "$PROJECT_INFO")"
+
+          DERIVED_DATA="$RUNNER_TEMP/ModernCalculatorIOS-DerivedData"
+
+          echo "Building scheme: $SCHEME"
+
+          xcodebuild \
+            -project "$PROJECT_PATH" \
+            -scheme "$SCHEME" \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$DERIVED_DATA" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+      
+      - name: Upload iOS Simulator app
+        uses: actions/upload-artifact@v7
+        with:
+          name: ModernCalculatorIOS-Simulator-App
+          path: ${{ runner.temp }}/ModernCalculatorIOS-DerivedData/Build/Products/Debug-iphonesimulator/*.app
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload Xcode project
         uses: actions/upload-artifact@v7
