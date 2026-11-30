@@ -96,7 +96,6 @@ jobs:
             -scheme "$SCHEME" \
             -configuration Debug \
             -sdk iphonesimulator \
-            -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$DERIVED_DATA" \
             -arch arm64 \
             CODE_SIGNING_ALLOWED=NO \
