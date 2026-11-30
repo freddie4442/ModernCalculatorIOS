@@ -5,7 +5,9 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - "ModernCalculatorIOS/**"
+      - "main.py"
+      - "theme.py"
+      - "assets/**"
       - ".github/workflows/ios-build.yml"
 
 permissions:
@@ -24,6 +26,12 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.11"
+
+      - name: Check source files
+        run: |
+          test -f main.py
+          test -f theme.py
+          test -f assets/fonts/seguisym.ttf
 
       - name: Check Xcode
         run: |
@@ -45,9 +53,23 @@ jobs:
         run: |
           toolchain build kivy
 
+      - name: Prepare calculator source
+        run: |
+          mkdir -p "$RUNNER_TEMP/ModernCalculatorIOSApp"
+
+          cp main.py theme.py "$RUNNER_TEMP/ModernCalculatorIOSApp/"
+
+          cp -R assets "$RUNNER_TEMP/ModernCalculatorIOSApp/assets"
+
       - name: Generate Xcode project
         run: |
-          toolchain create ModernCalculatorIOS "$GITHUB_WORKSPACE/ModernCalculatorIOS"
+          toolchain create ModernCalculatorIOS "$RUNNER_TEMP/ModernCalculatorIOSApp"
+
+      - name: Populate Xcode application folder
+        run: |
+          rsync -a --delete \
+            "$RUNNER_TEMP/ModernCalculatorIOSApp/" \
+            "$GITHUB_WORKSPACE/ModernCalculatorIOS-ios/YourApp/"
 
       - name: Upload Xcode project
         uses: actions/upload-artifact@v7
