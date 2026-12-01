@@ -1,4 +1,5 @@
 import ast
+import ctypes
 import json
 import math
 import operator
@@ -12,7 +13,6 @@ from pathlib import Path
 from kivy.config import Config
 Config.set("input", "mouse", "mouse,multitouch_on_demand")
 
-from kivy.uix.textinput import TextInput
 from kivy.animation import Animation
 from kivy.app import App
 from kivy.clock import Clock
@@ -22,15 +22,28 @@ from kivy.graphics import Color, Line, Rectangle, RoundedRectangle
 from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
+from kivy.uix.dropdown import DropDown
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.label import Label
 from kivy.uix.modalview import ModalView
 from kivy.uix.scrollview import ScrollView
-from kivy.uix.spinner import Spinner
+from kivy.uix.spinner import Spinner, SpinnerOption
+from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
-from kivy.utils import platform
+from kivy.utils import escape_markup, platform
 
-from theme import BG, ERROR, GLOW_ALPHA, GLOW_COLOR, KEY_STYLES, MUTED, PANEL, TEXT
+from theme import (
+    BG,
+    DIVIDER,
+    DROPDOWN_BG,
+    ERROR,
+    GLOW_ALPHA,
+    GLOW_COLOR,
+    KEY_STYLES,
+    MUTED,
+    PANEL,
+    TEXT,
+)
 
 # Haptics are optional: plyer isn't available on every platform/build,
 # so fall back to doing nothing rather than crashing if it's missing.
@@ -40,7 +53,198 @@ except Exception:
     vibrator = None
 
 
+class _UIEdgeInsets(ctypes.Structure):
+    _fields_ = [
+        ("top", ctypes.c_double),
+        ("left", ctypes.c_double),
+        ("bottom", ctypes.c_double),
+        ("right", ctypes.c_double),
+    ]
+
+
+class _CGRect(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_double),
+        ("y", ctypes.c_double),
+        ("width", ctypes.c_double),
+        ("height", ctypes.c_double),
+    ]
+
+
+class _IOSBridge:
+    """Lightweight ctypes bridge to UIKit for iOS haptics and safe-area insets."""
+
+    def __init__(self):
+        self._initialized = False
+        self._available = False
+        self._objc = None
+        self._msg_id = None
+        self._msg_id_long = None
+        self._msg_id_idx = None
+        self._msg_bool = None
+        self._msg_bool_id = None
+        self._msg_void = None
+        self._msg_insets = None
+        self._msg_rect = None
+        self._impact_generator = None
+
+    def _ensure_init(self):
+        if self._initialized:
+            return self._available
+        self._initialized = True
+        if platform != "ios":
+            return False
+        try:
+            objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+            objc.objc_getClass.argtypes = [ctypes.c_char_p]
+            objc.objc_getClass.restype = ctypes.c_void_p
+            objc.sel_registerName.argtypes = [ctypes.c_char_p]
+            objc.sel_registerName.restype = ctypes.c_void_p
+
+            fn_id = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+            fn_id_long = ctypes.CFUNCTYPE(
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long
+            )
+            fn_id_ulong = ctypes.CFUNCTYPE(
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong
+            )
+            fn_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            fn_bool_id = ctypes.CFUNCTYPE(
+                ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+            )
+            fn_void = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+            fn_insets = ctypes.CFUNCTYPE(_UIEdgeInsets, ctypes.c_void_p, ctypes.c_void_p)
+            fn_rect = ctypes.CFUNCTYPE(_CGRect, ctypes.c_void_p, ctypes.c_void_p)
+
+            msg_addr = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+            self._objc = objc
+            self._msg_id = fn_id(msg_addr)
+            self._msg_id_long = fn_id_long(msg_addr)
+            self._msg_id_idx = fn_id_ulong(msg_addr)
+            self._msg_bool = fn_bool(msg_addr)
+            self._msg_bool_id = fn_bool_id(msg_addr)
+            self._msg_void = fn_void(msg_addr)
+            self._msg_insets = fn_insets(msg_addr)
+            self._msg_rect = fn_rect(msg_addr)
+            self._available = True
+        except Exception:
+            self._available = False
+        return self._available
+
+    def _sel(self, name):
+        return self._objc.sel_registerName(name)
+
+    def trigger_impact(self):
+        if not self._ensure_init():
+            return
+        try:
+            if not self._impact_generator:
+                cls = self._objc.objc_getClass(b"UIImpactFeedbackGenerator")
+                if not cls:
+                    return
+                alloc = self._msg_id(cls, self._sel(b"alloc"))
+                # UIImpactFeedbackStyleLight = 0
+                gen = self._msg_id_long(alloc, self._sel(b"initWithStyle:"), 0)
+                if not gen:
+                    return
+                self._msg_void(gen, self._sel(b"retain"))
+                self._impact_generator = gen
+
+            self._msg_void(self._impact_generator, self._sel(b"prepare"))
+            self._msg_void(self._impact_generator, self._sel(b"impactOccurred"))
+        except Exception:
+            pass
+
+    def _get_key_window(self):
+        ui_app_cls = self._objc.objc_getClass(b"UIApplication")
+        if not ui_app_cls:
+            return None
+        shared_app = self._msg_id(ui_app_cls, self._sel(b"sharedApplication"))
+        if not shared_app:
+            return None
+
+        sel_resp = self._sel(b"respondsToSelector:")
+        if self._msg_bool_id(shared_app, sel_resp, self._sel(b"connectedScenes")):
+            scenes = self._msg_id(shared_app, self._sel(b"connectedScenes"))
+            if scenes:
+                all_objs = self._msg_id(scenes, self._sel(b"allObjects"))
+                count = ctypes.c_ulong(
+                    self._msg_id(all_objs, self._sel(b"count")) or 0
+                ).value
+                for idx in range(count):
+                    scene = self._msg_id_idx(
+                        all_objs, self._sel(b"objectAtIndex:"), idx
+                    )
+                    if scene and self._msg_bool_id(
+                        scene, sel_resp, self._sel(b"windows")
+                    ):
+                        windows = self._msg_id(scene, self._sel(b"windows"))
+                        w_count = ctypes.c_ulong(
+                            self._msg_id(windows, self._sel(b"count")) or 0
+                        ).value
+                        for w_idx in range(w_count):
+                            win = self._msg_id_idx(
+                                windows, self._sel(b"objectAtIndex:"), w_idx
+                            )
+                            if win and self._msg_bool(
+                                win, self._sel(b"isKeyWindow")
+                            ):
+                                return win
+                        if w_count > 0:
+                            return self._msg_id_idx(
+                                windows, self._sel(b"objectAtIndex:"), 0
+                            )
+
+        win = self._msg_id(shared_app, self._sel(b"keyWindow"))
+        if win:
+            return win
+        windows = self._msg_id(shared_app, self._sel(b"windows"))
+        if windows:
+            w_count = ctypes.c_ulong(
+                self._msg_id(windows, self._sel(b"count")) or 0
+            ).value
+            if w_count > 0:
+                return self._msg_id_idx(windows, self._sel(b"objectAtIndex:"), 0)
+        return None
+
+    def get_safe_area_insets(self):
+        """Return (top, left, bottom, right) safe-area insets in Kivy pixels."""
+        if not self._ensure_init():
+            return (0.0, 0.0, 0.0, 0.0)
+        try:
+            win = self._get_key_window()
+            if not win:
+                return (0.0, 0.0, 0.0, 0.0)
+            if not self._msg_bool_id(
+                win, self._sel(b"respondsToSelector:"), self._sel(b"safeAreaInsets")
+            ):
+                return (0.0, 0.0, 0.0, 0.0)
+
+            insets = self._msg_insets(win, self._sel(b"safeAreaInsets"))
+            scale = dp(1)
+            screen_cls = self._objc.objc_getClass(b"UIScreen")
+            if screen_cls:
+                main_screen = self._msg_id(screen_cls, self._sel(b"mainScreen"))
+                if main_screen:
+                    bounds = self._msg_rect(main_screen, self._sel(b"bounds"))
+                    if bounds.height > 0 and Window.height > 0:
+                        scale = Window.height / bounds.height
+
+            vals = (insets.top, insets.left, insets.bottom, insets.right)
+            if any((not math.isfinite(v) or v < 0 or v > 150) for v in vals):
+                return (0.0, 0.0, 0.0, 0.0)
+            return tuple(v * scale for v in vals)
+        except Exception:
+            return (0.0, 0.0, 0.0, 0.0)
+
+
+_IOS = _IOSBridge()
+
+
 def _vibrate_device():
+    if platform == "ios":
+        _IOS.trigger_impact()
+        return
     if platform != "android" or vibrator is None:
         return
     try:
@@ -49,13 +253,14 @@ def _vibrate_device():
         pass
 
 
-HISTORY_FILE = Path(__file__).with_name("history.json")
-SETTINGS_FILE = Path(__file__).with_name("settings.json")
 SYMBOL_FONT = str(
     Path(__file__).parent / "assets" / "fonts" / "seguisym.ttf"
 )
+_SYMBOL_FONT_EXISTS = Path(SYMBOL_FONT).exists()
 
 OPERATORS = ("+", "−", "×", "÷", "^", "%")
+BINARY_OPERATORS = ("+", "−", "×", "÷", "^")
+FUNCTION_TOKENS = ("factorial(", "sqrt(", "sin(", "cos(", "tan(", "log(", "ln(")
 
 # --------------------------------------------------
 # UNIT CONVERSION
@@ -243,6 +448,62 @@ def convert_units(category, value, from_unit, to_unit):
 # SAFE EVALUATION
 # --------------------------------------------------
 
+_EXPR_TOKEN_RE = re.compile(
+    r"\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|[a-zA-Z_]+|\*\*|[()+\-*/%]|\S"
+)
+_FUNC_NAMES = frozenset({"sin", "cos", "tan", "sqrt", "log", "ln", "factorial", "abs"})
+_CONST_NAMES = frozenset({"pi", "e"})
+
+
+def _insert_implicit_multiplication(expression):
+    tokens = _EXPR_TOKEN_RE.findall(expression)
+    if len(tokens) < 2:
+        return expression
+
+    out = [tokens[0]]
+    for curr in tokens[1:]:
+        prev = out[-1]
+        prev_is_num = prev[0].isdigit() or (len(prev) > 1 and prev[0] == ".")
+        curr_is_num = curr[0].isdigit() or (len(curr) > 1 and curr[0] == ".")
+        prev_ends_value = prev == ")" or prev in _CONST_NAMES or prev_is_num
+        curr_starts_value = (
+            curr == "("
+            or curr in _CONST_NAMES
+            or curr in _FUNC_NAMES
+            or (curr_is_num and (prev == ")" or prev in _CONST_NAMES))
+        )
+        if prev_ends_value and curr_starts_value:
+            out.append("*")
+        out.append(curr)
+    return "".join(out)
+
+
+def _safe_sin(x):
+    return 0.0 if x % 180 == 0 else math.sin(math.radians(x))
+
+
+def _safe_cos(x):
+    return 0.0 if (x - 90) % 180 == 0 else math.cos(math.radians(x))
+
+
+def _safe_tan(x):
+    if (x - 90) % 180 == 0:
+        raise ValueError("Undefined")
+    return 0.0 if x % 180 == 0 else math.tan(math.radians(x))
+
+
+def _safe_factorial(n):
+    if isinstance(n, bool) or not isinstance(n, (int, float)):
+        raise ValueError()
+    if isinstance(n, float):
+        if not math.isfinite(n) or not n.is_integer():
+            raise ValueError()
+        n = int(n)
+    if n < 0 or n > 500:
+        raise ValueError("Factorial out of range")
+    return math.factorial(n)
+
+
 def safe_evaluate(expression):
     expression = (
         expression.replace("×", "*")
@@ -251,15 +512,16 @@ def safe_evaluate(expression):
         .replace("^", "**")
         .replace("π", "pi")
     )
+    expression = _insert_implicit_multiplication(expression)
 
     functions = {
-        "sin": lambda x: math.sin(math.radians(x)),
-        "cos": lambda x: math.cos(math.radians(x)),
-        "tan": lambda x: math.tan(math.radians(x)),
+        "sin": _safe_sin,
+        "cos": _safe_cos,
+        "tan": _safe_tan,
         "sqrt": math.sqrt,
         "log": math.log10,
         "ln": math.log,
-        "factorial": math.factorial,
+        "factorial": _safe_factorial,
         "abs": abs,
     }
 
@@ -281,7 +543,7 @@ def safe_evaluate(expression):
             return calculate(node.body)
 
         if isinstance(node, ast.Constant):
-            if isinstance(node.value, (int, float)):
+            if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
                 return node.value
             raise ValueError()
 
@@ -294,7 +556,15 @@ def safe_evaluate(expression):
             operation = binary.get(type(node.op))
             if operation is None:
                 raise ValueError()
-            return operation(calculate(node.left), calculate(node.right))
+            left = calculate(node.left)
+            right = calculate(node.right)
+            if isinstance(node.op, ast.Pow):
+                if abs(left) > 1 and abs(right) > 1000:
+                    if abs(right) * math.log10(abs(left)) > 1000:
+                        raise OverflowError()
+                if left < 0 and isinstance(right, float) and not right.is_integer():
+                    raise ValueError("Complex result")
+            return operation(left, right)
 
         if isinstance(node, ast.UnaryOp):
             operation = unary.get(type(node.op))
@@ -315,11 +585,13 @@ def safe_evaluate(expression):
     open_brackets = expression.count("(")
     close_brackets = expression.count(")")
 
-    if open_brackets != close_brackets:
-        expression += ")" * (open_brackets - close_brackets) 
+    if open_brackets > close_brackets:
+        expression += ")" * (open_brackets - close_brackets)
 
-       
     result = calculate(ast.parse(expression, mode="eval"))
+
+    if isinstance(result, bool) or not isinstance(result, (int, float)):
+        raise ValueError()
 
     if isinstance(result, float) and not math.isfinite(result):
         raise ValueError()
@@ -328,10 +600,34 @@ def safe_evaluate(expression):
 
 
 def format_result(result):
+    if isinstance(result, bool):
+        raise ValueError()
+
+    if isinstance(result, int):
+        if abs(result) >= 10**15:
+            try:
+                return f"{float(result):.10g}"
+            except OverflowError:
+                sign = "-" if result < 0 else ""
+                s = str(abs(result))
+                return f"{sign}{s[0]}.{s[1:10].rstrip('0') or '0'}e+{len(s) - 1}"
+        return str(result)
+
     if isinstance(result, float):
-        result = round(result, 10)
-        if result.is_integer():
-            result = int(result)
+        if not math.isfinite(result):
+            raise ValueError()
+        if result == 0:
+            return "0"
+        if abs(result) >= 1e12 or abs(result) < 1e-9:
+            formatted = f"{result:.10g}"
+            return "0" if formatted == "-0" else formatted
+        rounded = round(result, 10)
+        if rounded == 0:
+            return "0"
+        if rounded.is_integer():
+            return str(int(rounded))
+        return f"{rounded:.10f}".rstrip("0").rstrip(".")
+
     return str(result)
 
 
@@ -607,7 +903,7 @@ class KeyButton(Button):
         target_color = self._pressed if pressed else self._normal
         target_glow = GLOW_ALPHA if pressed else 0
 
-        if pressed:
+        if pressed and not self.disabled:
             app = App.get_running_app()
             if app:
                 app.trigger_haptic()
@@ -632,6 +928,53 @@ class KeyButton(Button):
             self._icon_color.rgba = foreground
         if self.state != "down":
             self._color.rgb = normal[:3]
+
+
+class ConverterSpinnerOption(SpinnerOption):
+    """Dark-themed, iOS-sized option row for unit converter Spinners."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.background_normal = ""
+        self.background_down = ""
+        self.background_color = (0, 0, 0, 0)
+        self.color = TEXT
+        self.font_size = "16sp"
+        self.size_hint_y = None
+        self.height = dp(44)
+        self.halign = "left"
+        self.valign = "middle"
+        self.padding = (dp(14), 0)
+        self.bind(size=lambda obj, val: setattr(obj, "text_size", val))
+
+        with self.canvas.before:
+            self._bg_color = Color(*DROPDOWN_BG)
+            self._bg_rect = Rectangle(pos=self.pos, size=self.size)
+        self.bind(
+            pos=lambda w, v: setattr(self._bg_rect, "pos", v),
+            size=lambda w, v: setattr(self._bg_rect, "size", v),
+            state=self._on_option_state,
+        )
+
+    def _on_option_state(self, instance, state):
+        self._bg_color.rgba = (
+            KEY_STYLES["pill"][1] if state == "down" else DROPDOWN_BG
+        )
+
+
+class ConverterSpinnerDropdown(DropDown):
+    """Dark rounded dropdown container for unit converter Spinners."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.max_height = dp(264)
+        with self.canvas.before:
+            Color(*DROPDOWN_BG)
+            self._bg = RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(12)])
+        self.bind(
+            pos=lambda w, v: setattr(self._bg, "pos", v),
+            size=lambda w, v: setattr(self._bg, "size", v),
+        )
 
 
 def add_rounded_bg(widget, color, radius):
@@ -669,46 +1012,109 @@ class CalculatorApp(App):
         self.cursor_index = 0
         self._updating_expression = False
         self.history = []
-        self.scientific_visible = False 
+        self._history_dirty = True
+        self.scientific_visible = False
         self.just_calculated = False
         self._backspace_long_press = False
         self._backspace_clock = None
         self._copy_clock = None
+        self._copy_touch = None
+        self._copy_touch_pos = (0, 0)
+        self._copy_source = None
+        self._copy_feedback_clock = None
+        self._panel_close_events = {}
+        self._suppress_converter_events = False
 
-        self.history_file = Path(self.user_data_dir) / "history.json"
-        self.settings_file = Path(self.user_data_dir) / "settings.json"
+        data_dir = Path(self.user_data_dir)
+        data_dir.mkdir(parents=True, exist_ok=True)
+        self.history_file = data_dir / "history.json"
+        self.settings_file = data_dir / "settings.json"
 
         self.load_history()
         self.load_settings()
 
-        root = BoxLayout(
+        self.root_layout = BoxLayout(
             orientation="vertical",
-            padding=[dp(16), dp(14), dp(16), dp(16)],
+            padding=self._compute_root_padding(),
             spacing=dp(10),
         )
 
-        root.add_widget(self.build_top_bar())
-        root.add_widget(self.build_display())
-        root.add_widget(self.build_scientific())
-        root.add_widget(self.build_keypad())
+        self.root_layout.add_widget(self.build_top_bar())
+        self.root_layout.add_widget(self.build_display())
+        self.root_layout.add_widget(self.build_scientific())
+        self.root_layout.add_widget(self.build_keypad())
 
         self.build_history_view()
-        self.refresh_history()
         self.build_unit_converter_view()
         self.apply_saved_settings()
         self.update_display()
 
-        return root
+        Window.bind(size=self._on_window_resize)
+        if platform == "ios":
+            Clock.schedule_once(lambda dt: self._apply_safe_area_padding(), 0.1)
+            Clock.schedule_once(lambda dt: self._apply_safe_area_padding(), 0.5)
+
+        return self.root_layout
+
+    def on_pause(self):
+        # On iOS, backgrounding triggers on_pause rather than on_stop,
+        # and the OS may terminate suspended apps without calling on_stop.
+        self.save_settings()
+        self.save_history()
+        return True
 
     def on_stop(self):
         # Belt-and-braces: make sure the latest state is saved even if
         # something skipped an explicit save_settings() call earlier.
         self.save_settings()
+        self.save_history()
+
+    def _compute_root_padding(self):
+        top, left, bottom, right = _IOS.get_safe_area_insets()
+        if platform == "ios" and top <= 0:
+            ratio = Window.height / max(Window.width, 1)
+            top = dp(48) if ratio >= 1.9 else dp(20)
+            bottom = dp(24) if ratio >= 1.9 else dp(16)
+        return [
+            max(dp(16), left + dp(8)),
+            max(dp(14), top + dp(6)),
+            max(dp(16), right + dp(8)),
+            max(dp(16), bottom + dp(6)),
+        ]
+
+    def _apply_safe_area_padding(self):
+        pad = self._compute_root_padding()
+        self.root_layout.padding = pad
+        if hasattr(self, "converter_content"):
+            self.converter_content.padding = pad
+
+    def _update_scientific_metrics(self):
+        # Keep scientific rows comfortable on shorter screens (e.g. iPhone SE).
+        available = max(Window.height - self.root_layout.padding[1] - self.root_layout.padding[3], dp(400))
+        row_h = min(dp(46), max(dp(34), available * 0.062))
+        self.SCI_ROW_HEIGHT = row_h
+        self.scientific_height = row_h * 4 + self.SCI_SPACING * 3
+        if self.scientific_visible:
+            self.scientific_grid.height = self.scientific_height
+
+    def _on_window_resize(self, *args):
+        self._apply_safe_area_padding()
+        self._update_scientific_metrics()
+        if hasattr(self, "converter_keypad_grid"):
+            self.converter_keypad_grid.height = self._compute_converter_keypad_height()
+        if hasattr(self, "history_view"):
+            self.history_view.size = (Window.width * 0.88, Window.height * 0.72)
+            if self.history_view.parent:
+                self.history_view.center = Window.center
+        self._adjust_display_font_size()
+
+    def _compute_converter_keypad_height(self):
+        return min(dp(260), max(dp(190), Window.height * 0.34))
 
     # ---------------- Top bar ----------------
 
     def build_top_bar(self):
-        bar = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(8))
+        bar = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
 
         self.history_button = KeyButton("", "pill", icon="history",
                                         size_hint_x=None, width=dp(44))
@@ -740,14 +1146,14 @@ class CalculatorApp(App):
 
     # ---------------- Display ----------------
     def _on_expression_cursor(self, instance, cursor):
-         if not self._updating_expression:
+        if not self._updating_expression:
             self.cursor_index = cursor[0]
 
     def _restore_expression_cursor(self, dt):
         index = max(
             0, min(self.cursor_index, len(self.expression))
         )
-        self.expression_label.cursor = (index, 0)        
+        self.expression_label.cursor = (index, 0)
 
     def build_display(self):
         display = BoxLayout(orientation="vertical", size_hint_y=0.30,
@@ -766,20 +1172,29 @@ class CalculatorApp(App):
             cursor_width=dp(2),
             cursor_blink=True,
             keyboard_mode="managed",
+            use_bubble=False,
+            use_handles=False,
             font_size="52sp",
-            padding=[dp(4), dp(10), dp(4), dp(10)],
-            size_hint_y=0.62,
+            padding=[dp(4), dp(8), dp(4), dp(8)],
+            size_hint_y=0.64,
         )
         self.expression_label.bind(
-            cursor=self._on_expression_cursor
+            cursor=self._on_expression_cursor,
+            size=lambda *a: self._adjust_display_font_size(),
+            on_touch_down=self._on_result_touch_down,
+            on_touch_move=self._on_result_touch_move,
+            on_touch_up=self._on_result_touch_up,
         )
         self.preview_label = right_label(
             text="", color=MUTED, font_size="26sp", valign="middle",
-            size_hint_y=0.24,
+            size_hint_y=0.26,
+        )
+        self.preview_label.bind(
+            on_touch_down=self._on_result_touch_down,
+            on_touch_move=self._on_result_touch_move,
+            on_touch_up=self._on_result_touch_up,
         )
 
-        # Long-press the result to copy it to the clipboard.
-       
         display.add_widget(self.expression_label)
         display.add_widget(self.preview_label)
         return display
@@ -797,13 +1212,13 @@ class CalculatorApp(App):
 
         keys = [
             ("sin", "sin("), ("cos", "cos("), ("tan", "tan("), ("√", "sqrt("),
-            ("x²", "^2"), ("xʸ", "^"), ("log", "log("), ("ln", "ln("),
+            ("x[sup]2[/sup]", "^2"), ("x[sup]y[/sup]", "^"), ("log", "log("), ("ln", "ln("),
             ("1/x", "1/("), ("n!", "factorial("), ("e", "e"), ("π", "π"),
             ("+/−", "+/−"),
         ]
 
         for label, value in keys:
-            button = KeyButton(label, "sci", font_size="17sp")
+            button = KeyButton(label, "sci", font_size="17sp", markup=True)
             if label == "+/−":
                 button.bind(on_release=lambda *a: self.negate())
             else:
@@ -825,19 +1240,20 @@ class CalculatorApp(App):
             ("7", "num"), ("8", "num"), ("9", "num"), ("÷", "op"),
             ("4", "num"), ("5", "num"), ("6", "num"), ("×", "op"),
             ("1", "num"), ("2", "num"), ("3", "num"), ("−", "op"),
-            ("0", "num"), (".", "num"), ("+", "op"),("=", "eq"),
+            ("0", "num"), (".", "num"), ("+", "op"), ("=", "eq"),
         ]
 
         for label, kind in keys:
             if label in ("C", "⌫"):
-              kind = "pastel_red"
+                kind = "pastel_red"
 
             button = KeyButton(label, kind)
 
             if label == "C":
                 button.bind(on_release=lambda *a: self.clear())
             elif label == "⌫":
-                button.font_name = SYMBOL_FONT
+                if _SYMBOL_FONT_EXISTS:
+                    button.font_name = SYMBOL_FONT
                 # A quick tap backspaces one character; holding it
                 # down clears the whole expression instead.
                 button.bind(
@@ -846,8 +1262,6 @@ class CalculatorApp(App):
                 )
             elif label == "( )":
                 button.bind(on_release=lambda *a: self.add_parenthesis())
-            elif label == "+/−":
-                button.bind(on_release=lambda *a: self.negate())
             elif label == "=":
                 button.bind(on_release=lambda *a: self.calculate())
             else:
@@ -857,12 +1271,20 @@ class CalculatorApp(App):
 
         return keypad
 
-        # ---------------- Panel animations ----------------
+    # ---------------- Panel animations ----------------
+
+    def _cancel_panel_close(self, panel):
+        event = self._panel_close_events.pop(panel, None)
+        if event is not None:
+            Clock.unschedule(event)
 
     def animate_panel_open(self, panel, direction):
+        self._cancel_panel_close(panel)
         if panel.parent:
             return
         panel.open()
+        panel.center = Window.center
+        panel.do_layout()
 
         content = panel.children[0]
         target_x = content.x
@@ -882,6 +1304,7 @@ class CalculatorApp(App):
     def animate_panel_close(self, panel, direction):
         if not panel.parent:
             return
+        self._cancel_panel_close(panel)
 
         content = panel.children[0]
         target_x = (
@@ -891,15 +1314,20 @@ class CalculatorApp(App):
 
         Animation.cancel_all(content)
 
+        def _finish_dismiss(*args):
+            self._cancel_panel_close(panel)
+            if panel.parent:
+                panel.dismiss()
+
         animation = Animation(
             x=target_x,
             d=0.24,
             t="in_cubic",
         )
-        animation.bind(on_complete=lambda *a: panel.dismiss())
+        animation.bind(on_complete=_finish_dismiss)
         animation.start(content)
 
-        Clock.schedule_once(lambda dt: panel.dismiss(), 0.32)
+        self._panel_close_events[panel] = Clock.schedule_once(_finish_dismiss, 0.32)
 
     def collapse_scientific(self):
         if not self.scientific_visible:
@@ -939,14 +1367,14 @@ class CalculatorApp(App):
         content = BoxLayout(orientation="vertical", padding=dp(14), spacing=dp(8))
         add_rounded_bg(content, PANEL, dp(22))
 
-        header = BoxLayout(size_hint_y=None, height=dp(40))
+        header = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
         title = Label(text="History", color=TEXT, font_size="18sp",
-                      bold=True, halign="left")
+                      bold=True, halign="left", valign="middle")
         title.bind(size=lambda obj, value: setattr(obj, "text_size", value))
 
         clear_button = KeyButton(
             "Clear", "pill",
-            font_size="14sp", 
+            font_size="14sp",
             size_hint_x=None,
             width=dp(78),
         )
@@ -956,7 +1384,7 @@ class CalculatorApp(App):
             "×", "pill",
             font_size="22sp",
             size_hint_x=None,
-            width=dp(40),
+            width=dp(44),
         )
         close_button.bind(on_release=self.close_history)
 
@@ -967,7 +1395,7 @@ class CalculatorApp(App):
         self.history_list = GridLayout(cols=1, spacing=dp(4), size_hint_y=None)
         self.history_list.bind(minimum_height=self.history_list.setter("height"))
 
-        scroll = ScrollView()
+        scroll = ScrollView(bar_width=dp(3))
         scroll.add_widget(self.history_list)
 
         content.add_widget(header)
@@ -979,17 +1407,20 @@ class CalculatorApp(App):
             self.converter_view.dismiss()
 
         self.collapse_scientific()
-        self.refresh_history()
+        if self._history_dirty:
+            self.refresh_history()
 
         self.animate_panel_open(self.history_view, "left")
 
     def use_history_entry(self, entry):
-        self.expression = entry["result"]
+        self.expression = str(entry.get("result", ""))
+        self.cursor_index = len(self.expression)
         self.just_calculated = True
         self.update_display()
         self.close_history()
 
     def refresh_history(self):
+        self._history_dirty = False
         self.history_list.clear_widgets()
 
         if not self.history:
@@ -999,11 +1430,14 @@ class CalculatorApp(App):
             return
 
         for entry in self.history[:50]:
+            expr_text = escape_markup(str(entry.get("expression", "")))
+            res_text = escape_markup(str(entry.get("result", "")))
             item = Button(
-                text=f"[color=94a0ad]{entry['expression']}[/color]\n"
-                     f"[size=22sp]{entry['result']}[/size]",
+                text=f"[color=94a0ad]{expr_text}[/color]\n"
+                     f"[size=22sp]{res_text}[/size]",
                 markup=True,
                 halign="right",
+                valign="middle",
                 color=(0.35, 0.60, 1.0, 1),
                 size_hint_y=None,
                 height=dp(68),
@@ -1026,35 +1460,35 @@ class CalculatorApp(App):
             overlay_color=(0, 0, 0, 0),
         )
 
-        content = BoxLayout(
+        self.converter_content = BoxLayout(
             orientation="vertical",
-            padding=[dp(16), dp(14), dp(16), dp(16)],
-            spacing=dp(14),
+            padding=self._compute_root_padding(),
+            spacing=dp(12),
         )
-        add_rounded_bg(content, (0, 0, 0, 1), 0)
+        add_rounded_bg(self.converter_content, (0, 0, 0, 1), 0)
 
-        content.add_widget(self._build_converter_header())
-        content.add_widget(self._build_category_chip_row())
-        content.add_widget(self._build_unit_row(is_from=True))
-        content.add_widget(self._build_divider())
-        content.add_widget(self._build_unit_row(is_from=False))
-        content.add_widget(Widget())
-        content.add_widget(self._build_converter_keypad())
+        self.converter_content.add_widget(self._build_converter_header())
+        self.converter_content.add_widget(self._build_category_chip_row())
+        self.converter_content.add_widget(self._build_unit_row(is_from=True))
+        self.converter_content.add_widget(self._build_divider_with_swap())
+        self.converter_content.add_widget(self._build_unit_row(is_from=False))
+        self.converter_content.add_widget(Widget())
+        self.converter_content.add_widget(self._build_converter_keypad())
 
-        self.converter_view.add_widget(content)
+        self.converter_view.add_widget(self.converter_content)
 
         self.converter_value_text = "1"
-        self.select_category(next(iter(UNIT_CATEGORIES)))
+        self.select_category(next(iter(UNIT_CATEGORIES)), save=False)
 
     def _build_converter_header(self):
-        header = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(10))
+        header = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(10))
 
         back_button = KeyButton("", "pill", icon="back",
-                                size_hint_x=None, width=dp(36))
+                                size_hint_x=None, width=dp(44))
         back_button.bind(on_release=self.close_converter)
 
         title = Label(text="Unit converter", color=TEXT, font_size="18sp",
-                      bold=True, halign="left")
+                      bold=True, halign="left", valign="middle")
         title.bind(size=lambda obj, value: setattr(obj, "text_size", value))
 
         header.add_widget(back_button)
@@ -1062,19 +1496,23 @@ class CalculatorApp(App):
         return header
 
     def _build_category_chip_row(self):
-        chip_scroll = ScrollView(size_hint_y=None, height=dp(42),
+        chip_scroll = ScrollView(size_hint_y=None, height=dp(44),
                                  do_scroll_y=False, bar_width=0)
 
-        chip_row = BoxLayout(size_hint_x=None, spacing=dp(8))
+        chip_row = BoxLayout(size_hint_x=None, spacing=dp(8), padding=[0, dp(4), 0, dp(4)])
         chip_row.bind(minimum_width=chip_row.setter("width"))
 
         self._category_chips = {}
         for name in UNIT_CATEGORIES:
             chip = KeyButton(name, "pill", font_size="14sp")
             chip.size_hint = (None, None)
-            chip.height = dp(34)
-           
+            chip.height = dp(36)
             chip.width = dp(20) + len(name) * dp(8)
+            chip.bind(
+                texture_size=lambda inst, ts: setattr(
+                    inst, "width", max(dp(56), ts[0] + dp(26))
+                )
+            )
             chip.bind(on_release=lambda inst, n=name: self.select_category(n))
             self._category_chips[name] = chip
             chip_row.add_widget(chip)
@@ -1085,7 +1523,7 @@ class CalculatorApp(App):
     def _build_divider(self):
         line = Widget(size_hint_y=None, height=dp(1))
         with line.canvas:
-            Color(1, 1, 1, 0.08)
+            Color(*DIVIDER)
             rect = Rectangle(pos=line.pos, size=line.size)
         line.bind(
             pos=lambda w, v: setattr(rect, "pos", v),
@@ -1093,29 +1531,48 @@ class CalculatorApp(App):
         )
         return line
 
+    def _build_divider_with_swap(self):
+        container = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(10))
+        left_wrap = BoxLayout(orientation="vertical")
+        left_wrap.add_widget(Widget())
+        left_wrap.add_widget(self._build_divider())
+        left_wrap.add_widget(Widget())
+
+        swap_button = KeyButton("", "pill", icon="swap",
+                                size_hint_x=None, width=dp(44))
+        swap_button.bind(on_release=self.swap_converter_units)
+
+        container.add_widget(left_wrap)
+        container.add_widget(swap_button)
+        return container
+
     def _build_unit_row(self, is_from):
         row = BoxLayout(orientation="vertical", size_hint_y=None,
-                        height=dp(76), spacing=dp(4))
+                        height=dp(86), spacing=dp(4))
 
         spinner = Spinner(
-            text="", values=[],  
-            size_hint=(None, None), size=(dp(170), dp(28)),
+            text="", values=[],
+            size_hint=(None, None), size=(dp(210), dp(36)),
             background_normal="", background_down="",
             background_color=(0, 0, 0, 0),
-            color=MUTED, font_size="15sp",
+            color=MUTED, font_size="16sp",
+            halign="left", valign="middle",
+            option_cls=ConverterSpinnerOption,
+            dropdown_cls=ConverterSpinnerDropdown,
         )
+        spinner.bind(size=lambda obj, val: setattr(obj, "text_size", val))
         spinner.bind(text=lambda *a: self.on_unit_spinner_change())
 
         value_label = right_label(
             text="", color=TEXT,
             font_size="34sp" if is_from else "26sp",
+            valign="middle",
         )
 
-        value_box = BoxLayout(size_hint_y=None, height=dp(48),
+        value_box = BoxLayout(size_hint_y=None, height=dp(46),
                               padding=[dp(10), 0, dp(10), 0])
         if is_from:
-    
-            add_rounded_bg(value_box, (0.07, 0.19, 0.17, 1), dp(8))
+            add_rounded_bg(value_box, (0.07, 0.19, 0.17, 1), dp(10))
         value_box.add_widget(value_label)
 
         row.add_widget(spinner)
@@ -1131,8 +1588,11 @@ class CalculatorApp(App):
         return row
 
     def _build_converter_keypad(self):
-        keypad = GridLayout(cols=4, spacing=dp(10),
-                            size_hint_y=None, height=dp(260))
+        keypad = GridLayout(
+            cols=4, spacing=dp(10),
+            size_hint_y=None, height=self._compute_converter_keypad_height(),
+        )
+        self.converter_keypad_grid = keypad
 
         keys = [
             ("7", "num", "7"), ("8", "num", "8"),
@@ -1154,7 +1614,7 @@ class CalculatorApp(App):
             else:
                 button = KeyButton(label, kind)
 
-            if label == "⌫":
+            if label == "⌫" and _SYMBOL_FONT_EXISTS:
                 # Match the main keypad: the glyph needs this font or
                 # it renders as an empty box on most devices.
                 button.font_name = SYMBOL_FONT
@@ -1172,26 +1632,51 @@ class CalculatorApp(App):
 
         self.animate_panel_open(self.converter_view, "right")
 
-    def select_category(self, name):
+    def select_category(self, name, from_unit=None, to_unit=None, save=True):
         self.converter_category = name
         names = list(UNIT_CATEGORIES[name])
 
-        self.from_unit_spinner.values = names
-        self.to_unit_spinner.values = names
-        self.from_unit_spinner.text = names[0]
-        self.to_unit_spinner.text = names[1] if len(names) > 1 else names[0]
+        self._suppress_converter_events = True
+        try:
+            self.from_unit_spinner.values = names
+            self.to_unit_spinner.values = names
+            self.from_unit_spinner.text = (
+                from_unit if from_unit in names else names[0]
+            )
+            self.to_unit_spinner.text = (
+                to_unit if to_unit in names else (names[1] if len(names) > 1 else names[0])
+            )
+        finally:
+            self._suppress_converter_events = False
 
         for chip_name, chip in self._category_chips.items():
             chip.set_style("pill_active" if chip_name == name else "pill")
 
+        self.update_converter_display()
+        if save:
+            self._save_converter_settings()
+
+    def swap_converter_units(self, *args):
+        self._suppress_converter_events = True
+        try:
+            old_from = self.from_unit_spinner.text
+            self.from_unit_spinner.text = self.to_unit_spinner.text
+            self.to_unit_spinner.text = old_from
+        finally:
+            self._suppress_converter_events = False
         self.on_unit_spinner_change()
 
-    def on_unit_spinner_change(self):
-        self.update_converter_display()
+    def _save_converter_settings(self):
         self.settings["converter_category"] = self.converter_category
         self.settings["converter_from_unit"] = self.from_unit_spinner.text
         self.settings["converter_to_unit"] = self.to_unit_spinner.text
         self.save_settings()
+
+    def on_unit_spinner_change(self):
+        if self._suppress_converter_events:
+            return
+        self.update_converter_display()
+        self._save_converter_settings()
 
     def converter_keypad(self, key):
         text = self.converter_value_text
@@ -1199,14 +1684,17 @@ class CalculatorApp(App):
         if key == "C":
             text = "0"
         elif key == "⌫":
-            text = text[:-1] or "0"
+            text = text[:-1]
+            if not text or text == "-":
+                text = "0"
         elif key == "+/-":
-            text = text[1:] if text.startswith("-") else (
-                "-" + text if text != "0" else text
-            )
+            if text.startswith("-"):
+                text = text[1:] or "0"
+            elif text != "0":
+                text = "-" + text
         elif key == ".":
             if "." not in text:
-                text += "."
+                text = "-0." if text == "-" else text + "."
         elif key in ("↑", "↓"):
             try:
                 step = 1 if key == "↑" else -1
@@ -1214,7 +1702,12 @@ class CalculatorApp(App):
             except Exception:
                 pass
         else:
-            text = key if text == "0" else text + key
+            if text == "0":
+                text = key
+            elif text == "-0":
+                text = "-" + key
+            else:
+                text += key
 
         self.converter_value_text = text
         self.update_converter_display()
@@ -1244,6 +1737,27 @@ class CalculatorApp(App):
     # DISPLAY
     # --------------------------------------------------
 
+    def _adjust_display_font_size(self):
+        if not hasattr(self, "expression_label"):
+            return
+        length = len(self.expression)
+        if length > 22:
+            target_sp = 24
+        elif length > 16:
+            target_sp = 30
+        elif length > 11:
+            target_sp = 38
+        elif length > 7:
+            target_sp = 46
+        else:
+            target_sp = 52
+
+        if self.expression_label.height > 0:
+            max_sp = max(20, min(52, int(self.expression_label.height / dp(1.35))))
+            target_sp = min(target_sp, max_sp)
+
+        self.expression_label.font_size = f"{target_sp}sp"
+
     def update_display(self):
         text = self.expression
 
@@ -1264,37 +1778,25 @@ class CalculatorApp(App):
         Clock.schedule_once(self._restore_expression_cursor, 0)
 
         self.expression_label.color = TEXT
-
-        # Automatically adjust font size based on expression length.
-        length = len(text)
-
-        if length > 22:
-            size = "24sp"
-        elif length > 16:
-            size = "30sp"
-        elif length > 11:
-            size = "38sp"
-        elif length > 7:
-            size = "46sp"
-        else:
-            size = "52sp"
-
-        self.expression_label.font_size = size
+        self._adjust_display_font_size()
 
         # Update the live calculation preview.
+        if self._copy_feedback_clock:
+            Clock.unschedule(self._copy_feedback_clock)
+            self._copy_feedback_clock = None
         self.preview_label.color = MUTED
         self.preview_label.text = self.live_preview()
-        def _restore_expression_cursor(self, index):
-            index = min(index, len(self.expression))
-            self.expression_label.cursor = (index, 0)
 
     def live_preview(self):
         """Show the running answer in grey while the user is typing."""
         if not self.expression or self.just_calculated:
             return ""
-        if self.expression[-1] in OPERATORS + ("(",):
+        if self.expression[-1] in OPERATORS + ("(", "-"):
             return ""
-        if not re.search(r"[+−×÷^%(]|sin|cos|tan|sqrt|log|ln|factorial", self.expression):
+        if not re.search(
+            r"[+−×÷^%(]|sin|cos|tan|sqrt|log|ln|factorial|π|(?<![0-9.])e(?![+-]?[0-9])",
+            self.expression,
+        ):
             return ""
 
         try:
@@ -1310,40 +1812,66 @@ class CalculatorApp(App):
         if not instance.collide_point(*touch.pos):
             return False
 
+        if self._copy_clock:
+            Clock.unschedule(self._copy_clock)
+        self._copy_touch = touch
+        self._copy_touch_pos = touch.pos
+        self._copy_source = instance
         self._copy_clock = Clock.schedule_once(
             lambda dt: self.copy_result_to_clipboard(), 0.55
         )
-        return True
+        return False
+
+    def _on_result_touch_move(self, instance, touch):
+        if touch is self._copy_touch and self._copy_clock:
+            dx = touch.x - self._copy_touch_pos[0]
+            dy = touch.y - self._copy_touch_pos[1]
+            if (dx * dx + dy * dy) > dp(10) ** 2:
+                Clock.unschedule(self._copy_clock)
+                self._copy_clock = None
+        return False
 
     def _on_result_touch_up(self, instance, touch):
-        if self._copy_clock:
-            Clock.unschedule(self._copy_clock)
-            self._copy_clock = None
+        if touch is self._copy_touch:
+            self._copy_touch = None
+            if self._copy_clock:
+                Clock.unschedule(self._copy_clock)
+                self._copy_clock = None
         return False
 
     def copy_result_to_clipboard(self):
+        self._copy_clock = None
+        text_to_copy = self.expression or "0"
+        if (
+            self._copy_source is self.preview_label
+            and self.preview_label.text
+            and self.preview_label.text not in ("Copied!", "Invalid format")
+        ):
+            text_to_copy = self.preview_label.text
+
         try:
-            Clipboard.copy(self.expression or "0")
+            Clipboard.copy(text_to_copy)
         except Exception:
             return
 
+        self.trigger_haptic()
         self.flash_copied_feedback()
 
     def flash_copied_feedback(self):
-        previous_text = self.preview_label.text
-        previous_color = self.preview_label.color
+        if self._copy_feedback_clock:
+            Clock.unschedule(self._copy_feedback_clock)
 
         self.preview_label.text = "Copied!"
         self.preview_label.color = GLOW_COLOR
 
-        Clock.schedule_once(
-            lambda dt: self._restore_preview_label(previous_text, previous_color),
-            0.9,
+        self._copy_feedback_clock = Clock.schedule_once(
+            self._restore_preview_label, 0.9
         )
 
-    def _restore_preview_label(self, text, color):
-        self.preview_label.text = text
-        self.preview_label.color = color
+    def _restore_preview_label(self, dt=None):
+        self._copy_feedback_clock = None
+        self.preview_label.color = MUTED
+        self.preview_label.text = self.live_preview()
 
     # --------------------------------------------------
     # INPUT
@@ -1352,9 +1880,8 @@ class CalculatorApp(App):
     def add_input(self, value):
         self.insert_at_cursor(value)
 
-
     def insert_at_cursor(self, value):
-        if self.just_calculated and value not in OPERATORS:
+        if self.just_calculated and value not in OPERATORS and value != "^2":
             self.expression = ""
             self.cursor_index = 0
 
@@ -1363,7 +1890,34 @@ class CalculatorApp(App):
         if value == "%":
             value = "/100"
 
-        index = self.cursor_index
+        index = max(0, min(self.cursor_index, len(self.expression)))
+
+        # Avoid consecutive decimal points within the current number token.
+        if value == ".":
+            left_num = re.search(r"[\d.]*$", self.expression[:index])
+            right_num = re.match(r"[\d.]*", self.expression[index:])
+            token = (left_num.group(0) if left_num else "") + (
+                right_num.group(0) if right_num else ""
+            )
+            if "." in token:
+                return
+            if not (left_num and left_num.group(0)):
+                value = "0."
+
+        # Replace trailing binary operator if another binary operator is tapped
+        # (while still allowing unary '−' after '(', '×', '÷', or '^').
+        if value in BINARY_OPERATORS and index > 0:
+            prev_char = self.expression[index - 1]
+            if prev_char in BINARY_OPERATORS:
+                if not (value == "−" and prev_char in ("×", "÷", "^")):
+                    self.expression = (
+                        self.expression[:index - 1]
+                        + value
+                        + self.expression[index:]
+                    )
+                    self.cursor_index = index
+                    self.update_display()
+                    return
 
         self.expression = (
             self.expression[:index]
@@ -1372,47 +1926,75 @@ class CalculatorApp(App):
         )
 
         self.cursor_index = index + len(value)
-        self.update_display()   
+        self.update_display()
 
     def add_parenthesis(self):
         if self.just_calculated:
-           self.expression = ""
-           self.just_calculated = False
+            self.expression = ""
+            self.cursor_index = 0
+            self.just_calculated = False
 
-        opened = self.expression.count("(")
-        closed = self.expression.count(")")
-        last = self.expression[-1:] if self.expression else ""
+        prefix = self.expression[:self.cursor_index]
+        opened = prefix.count("(")
+        closed = prefix.count(")")
+        last = prefix[-1:] if prefix else ""
 
         if opened > closed and (last.isdigit() or last in (")", "e", "π")):
-            self.expression += ")"
+            self.insert_at_cursor(")")
         else:
-            self.expression += "("
-
-        self.update_display()
+            self.insert_at_cursor("(")
 
     def negate(self):
-        wrapped = re.search(r"\(−(\d+\.?\d*)\)$", self.expression)
-        plain = re.search(r"(\d+\.?\d*)$", self.expression)
+        index = max(0, min(self.cursor_index, len(self.expression)))
+        prefix = self.expression[:index]
+        suffix = self.expression[index:]
 
-        if wrapped:
-            self.expression = (
-                self.expression[:wrapped.start()] + wrapped.group(1)
-            )
-        elif plain:
-            self.expression = (
-                self.expression[:plain.start()] + f"(−{plain.group(1)})"
-            )
+        # Negative result produced by calculate() uses leading ASCII '-'.
+        if not suffix and re.fullmatch(r"-\d*\.?\d+", prefix):
+            new_prefix = prefix[1:]
+        else:
+            wrapped = re.search(r"\(−(\d*\.?\d+)\)$", prefix)
+            plain = re.search(r"(\d*\.?\d+)$", prefix)
+            open_neg = re.search(r"\(−$", prefix)
+            if wrapped:
+                new_prefix = prefix[:wrapped.start()] + wrapped.group(1)
+            elif plain:
+                new_prefix = prefix[:plain.start()] + f"(−{plain.group(1)})"
+            elif open_neg:
+                new_prefix = prefix[:open_neg.start()]
+            elif not prefix or prefix[-1] in BINARY_OPERATORS + ("(",):
+                new_prefix = prefix + "(−"
+            else:
+                return
 
+        self.expression = new_prefix + suffix
+        self.cursor_index = len(new_prefix)
         self.just_calculated = False
         self.update_display()
 
     def clear(self):
         self.expression = ""
+        self.cursor_index = 0
         self.just_calculated = False
         self.update_display()
 
     def backspace(self):
-        self.expression = self.expression[:-1]
+        index = max(0, min(self.cursor_index, len(self.expression)))
+        if index == 0:
+            self.just_calculated = False
+            return
+
+        prefix = self.expression[:index]
+        suffix = self.expression[index:]
+
+        step = 1
+        for tok in FUNCTION_TOKENS:
+            if prefix.endswith(tok):
+                step = len(tok)
+                break
+
+        self.expression = prefix[:-step] + suffix
+        self.cursor_index = index - step
         self.just_calculated = False
         self.update_display()
 
@@ -1455,9 +2037,12 @@ class CalculatorApp(App):
         self.history.insert(0, {"expression": original, "result": result})
         self.history = self.history[:100]
         self.save_history()
-        self.refresh_history()
+        self._history_dirty = True
+        if self.history_view.parent:
+            self.refresh_history()
 
         self.expression = result
+        self.cursor_index = len(result)
         self.just_calculated = True
         self.update_display()
 
@@ -1478,6 +2063,7 @@ class CalculatorApp(App):
 
         if self.scientific_visible:
             self.scientific_grid.disabled = False
+            self.scientific_button.set_style("pill_active")
 
             Animation(
                 height=self.scientific_height,
@@ -1485,10 +2071,9 @@ class CalculatorApp(App):
                 d=0.28,
                 t="out_cubic",
             ).start(self.scientific_grid)
-
-
         else:
             self.scientific_grid.disabled = True
+            self.scientific_button.set_style("pill")
 
             Animation(
                 height=0,
@@ -1497,7 +2082,6 @@ class CalculatorApp(App):
                 t="out_cubic",
             ).start(self.scientific_grid)
 
-
         self.settings["scientific_visible"] = self.scientific_visible
         self.save_settings()
 
@@ -1505,18 +2089,31 @@ class CalculatorApp(App):
     # HISTORY STORAGE
     # --------------------------------------------------
 
+    def _write_json_atomic(self, target_path, data):
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target_path.with_suffix(".tmp")
+        tmp_path.write_text(
+            json.dumps(data, separators=(",", ":")), encoding="utf-8"
+        )
+        tmp_path.replace(target_path)
+
     def load_history(self):
         try:
             if self.history_file.exists():
-                self.history = json.loads(self.history_file.read_text(encoding="utf-8"))
+                loaded = json.loads(self.history_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    self.history = [
+                        e for e in loaded
+                        if isinstance(e, dict) and "expression" in e and "result" in e
+                    ]
+                else:
+                    self.history = []
         except (OSError, json.JSONDecodeError):
             self.history = []
 
     def save_history(self):
         try:
-            self.history_file.write_text(
-                json.dumps(self.history, indent=4), encoding="utf-8"
-            )
+            self._write_json_atomic(self.history_file, self.history)
         except OSError:
             pass
 
@@ -1534,7 +2131,8 @@ class CalculatorApp(App):
     def load_settings(self):
         try:
             if self.settings_file.exists():
-                self.settings = json.loads(self.settings_file.read_text(encoding="utf-8"))
+                loaded = json.loads(self.settings_file.read_text(encoding="utf-8"))
+                self.settings = loaded if isinstance(loaded, dict) else {}
             else:
                 self.settings = {}
         except (OSError, json.JSONDecodeError):
@@ -1542,9 +2140,7 @@ class CalculatorApp(App):
 
     def save_settings(self):
         try:
-            self.settings_file.write_text(
-                json.dumps(self.settings, indent=4), encoding="utf-8"
-            )
+            self._write_json_atomic(self.settings_file, self.settings)
         except OSError:
             pass
 
@@ -1552,16 +2148,12 @@ class CalculatorApp(App):
         category = self.settings.get("converter_category")
 
         if category in UNIT_CATEGORIES:
-            self.select_category(category)
-
-            units = list(UNIT_CATEGORIES[category])
-            from_unit = self.settings.get("converter_from_unit")
-            to_unit = self.settings.get("converter_to_unit")
-
-            if from_unit in units:
-                self.from_unit_spinner.text = from_unit
-            if to_unit in units:
-                self.to_unit_spinner.text = to_unit
+            self.select_category(
+                category,
+                from_unit=self.settings.get("converter_from_unit"),
+                to_unit=self.settings.get("converter_to_unit"),
+                save=False,
+            )
 
         if self.settings.get("scientific_visible"):
             # Restore instantly, no slide-open animation, since this
@@ -1570,6 +2162,7 @@ class CalculatorApp(App):
             self.scientific_grid.height = self.scientific_height
             self.scientific_grid.opacity = 1
             self.scientific_grid.disabled = False
+            self.scientific_button.set_style("pill_active")
 
     # --------------------------------------------------
     # HAPTICS
