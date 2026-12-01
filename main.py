@@ -4,6 +4,7 @@ import json
 import math
 import operator
 import re
+import time
 from pathlib import Path
 
 # Must be set before any other Kivy import creates the window — this
@@ -646,6 +647,7 @@ class KeyButton(Button):
 
     GLOW_PAD = dp(10)
     ICON_LINE_WIDTH = dp(1.6)
+    _last_non_mouse_touch = (0.0, 0.0, 0.0)
 
     def __init__(self, text, kind="num", font_size="24sp", icon=None, **kwargs):
         super().__init__(text=text, **kwargs)
@@ -655,6 +657,7 @@ class KeyButton(Button):
         self._pressed = pressed
         self._icon = icon
         self._icon_graphics = {}
+        self._last_press_time = 0.0
 
         self.background_normal = ""
         self.background_down = ""
@@ -726,24 +729,45 @@ class KeyButton(Button):
 
         return {}
 
+    def on_touch_down(self, touch):
+        if self.disabled or not self.collide_point(*touch.pos):
+            return False
+        if getattr(touch, "is_mouse_scrolling", False):
+            return False
+
+        now = time.monotonic()
+        device = getattr(touch, "device", "")
+        if device != "mouse":
+            KeyButton._last_non_mouse_touch = (now, touch.x, touch.y)
+        else:
+            last_t, last_x, last_y = KeyButton._last_non_mouse_touch
+            if (now - last_t) < 0.25:
+                dx = touch.x - last_x
+                dy = touch.y - last_y
+                if (dx * dx + dy * dy) < dp(40) ** 2:
+                    return False
+
+        if (now - self._last_press_time) < 0.045:
+            return False
+        self._last_press_time = now
+
+        return super().on_touch_down(touch)
+
     def _redraw(self, *args):
         self._rect.pos = self.pos
         self._rect.size = self.size
-        self._rect.radius = [min(self.width, self.height) * 0.38]
+        self._rect.radius = [max(0.0, min(self.width, self.height) * 0.38)]
 
         self._glow_rect.pos = (
             self.x - self.GLOW_PAD,
             self.y - self.GLOW_PAD,
         )
-        self._glow_rect.size = (
-            self.width + self.GLOW_PAD * 2,
-            self.height + self.GLOW_PAD * 2,
-        )
-        self._glow_rect.radius = [
-            min(self._glow_rect.size) * 0.38
-        ]
+        glow_w = max(0.0, self.width + self.GLOW_PAD * 2)
+        glow_h = max(0.0, self.height + self.GLOW_PAD * 2)
+        self._glow_rect.size = (glow_w, glow_h)
+        self._glow_rect.radius = [max(0.0, min(glow_w, glow_h) * 0.38)]
 
-        if self._icon:
+        if self._icon and self.width > 0 and self.height > 0:
             self._update_icon()
 
     def _update_icon(self):
@@ -977,6 +1001,13 @@ class ConverterSpinnerDropdown(DropDown):
         )
 
 
+class DisplayInput(TextInput):
+    """Read-only calculator display that yields hardware key events to the app."""
+
+    def keyboard_on_key_down(self, window, keycode, text, modifiers):
+        return False
+
+
 def add_rounded_bg(widget, color, radius):
     with widget.canvas.before:
         Color(*color)
@@ -1024,6 +1055,8 @@ class CalculatorApp(App):
         self._copy_feedback_clock = None
         self._panel_close_events = {}
         self._suppress_converter_events = False
+        self._suppressed_touch_uids = set()
+        self._last_non_mouse_touch = (0.0, 0.0, 0.0)
 
         data_dir = Path(self.user_data_dir)
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -1049,12 +1082,141 @@ class CalculatorApp(App):
         self.apply_saved_settings()
         self.update_display()
 
-        Window.bind(size=self._on_window_resize)
+        Window.bind(
+            size=self._on_window_resize,
+            on_key_down=self._on_key_down,
+            on_touch_down=self._dedup_touch_down,
+            on_touch_move=self._dedup_touch_move,
+            on_touch_up=self._dedup_touch_up,
+        )
         if platform == "ios":
             Clock.schedule_once(lambda dt: self._apply_safe_area_padding(), 0.1)
             Clock.schedule_once(lambda dt: self._apply_safe_area_padding(), 0.5)
 
         return self.root_layout
+
+    def _dedup_touch_down(self, window, touch):
+        if getattr(touch, "is_mouse_scrolling", False):
+            return False
+        now = time.monotonic()
+        device = getattr(touch, "device", "")
+        if device != "mouse":
+            self._last_non_mouse_touch = (now, touch.x, touch.y)
+            return False
+
+        last_t, last_x, last_y = self._last_non_mouse_touch
+        if (now - last_t) < 0.25:
+            dx = touch.x - last_x
+            dy = touch.y - last_y
+            if (dx * dx + dy * dy) < dp(40) ** 2:
+                self._suppressed_touch_uids.add(touch.uid)
+                return True
+        return False
+
+    def _dedup_touch_move(self, window, touch):
+        return touch.uid in self._suppressed_touch_uids
+
+    def _dedup_touch_up(self, window, touch):
+        if touch.uid in self._suppressed_touch_uids:
+            self._suppressed_touch_uids.discard(touch.uid)
+            return True
+        return False
+
+    def _on_key_down(self, window, key, scancode, codepoint, modifiers):
+        mods = set(modifiers or ())
+        if "ctrl" in mods or "meta" in mods:
+            ch = (codepoint or "").lower()
+            if ch == "c":
+                self.copy_result_to_clipboard()
+                return True
+            if ch in ("a", "l"):
+                self.clear()
+                return True
+            return False
+
+        if self.history_view.parent:
+            if key == 27:
+                self.close_history()
+                return True
+            return False
+
+        if self.converter_view.parent:
+            if key == 27:
+                self.close_converter()
+                return True
+            conv_numpad = {256 + i: str(i) for i in range(10)}
+            conv_numpad[266] = "."
+            if key in conv_numpad:
+                self.converter_keypad(conv_numpad[key])
+                return True
+            if key == 8:
+                self.converter_keypad("⌫")
+                return True
+            if key == 127 or (codepoint or "").lower() == "c":
+                self.converter_keypad("C")
+                return True
+            if key == 273:
+                self.converter_keypad("↑")
+                return True
+            if key == 274:
+                self.converter_keypad("↓")
+                return True
+            if codepoint and codepoint in "0123456789.":
+                self.converter_keypad(codepoint)
+                return True
+            return False
+
+        numpad_map = {256 + i: str(i) for i in range(10)}
+        numpad_map.update({266: ".", 267: "÷", 268: "×", 269: "−", 270: "+"})
+        if key in numpad_map:
+            self.add_input(numpad_map[key])
+            return True
+
+        if key in (13, 271) or codepoint == "=":
+            self.calculate()
+            return True
+
+        if key == 8:
+            self.backspace()
+            return True
+
+        if key in (27, 127) or (codepoint or "").lower() == "c":
+            self.clear()
+            return True
+
+        if key == 276:  # Left arrow
+            self.cursor_index = max(0, self.cursor_index - 1)
+            self.expression_label.cursor = (self.cursor_index, 0)
+            return True
+
+        if key == 275:  # Right arrow
+            self.cursor_index = min(len(self.expression), self.cursor_index + 1)
+            self.expression_label.cursor = (self.cursor_index, 0)
+            return True
+
+        if codepoint:
+            if codepoint in "0123456789.()^%":
+                self.add_input(codepoint)
+                return True
+            op_map = {"+": "+", "-": "−", "*": "×", "/": "÷"}
+            if codepoint in op_map:
+                self.add_input(op_map[codepoint])
+                return True
+            sci_map = {
+                "s": "sin(",
+                "t": "tan(",
+                "l": "log(",
+                "n": "ln(",
+                "r": "sqrt(",
+                "p": "π",
+                "e": "e",
+                "!": "factorial(",
+            }
+            if codepoint in sci_map:
+                self.add_input(sci_map[codepoint])
+                return True
+
+        return False
 
     def on_pause(self):
         # On iOS, backgrounding triggers on_pause rather than on_stop,
@@ -1159,7 +1321,7 @@ class CalculatorApp(App):
         display = BoxLayout(orientation="vertical", size_hint_y=0.30,
                             padding=[dp(6), 0, dp(6), 0], spacing=dp(2))
 
-        self.expression_label = TextInput(
+        self.expression_label = DisplayInput(
             text="",
             readonly=True,
             multiline=False,
@@ -1212,13 +1374,13 @@ class CalculatorApp(App):
 
         keys = [
             ("sin", "sin("), ("cos", "cos("), ("tan", "tan("), ("√", "sqrt("),
-            ("x[sup]2[/sup]", "^2"), ("x[sup]y[/sup]", "^"), ("log", "log("), ("ln", "ln("),
+            ("x²", "^2"), ("x^y", "^"), ("log", "log("), ("ln", "ln("),
             ("1/x", "1/("), ("n!", "factorial("), ("e", "e"), ("π", "π"),
             ("+/−", "+/−"),
         ]
 
         for label, value in keys:
-            button = KeyButton(label, "sci", font_size="17sp", markup=True)
+            button = KeyButton(label, "sci", font_size="17sp")
             if label == "+/−":
                 button.bind(on_release=lambda *a: self.negate())
             else:
