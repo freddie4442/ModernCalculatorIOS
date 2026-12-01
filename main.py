@@ -1,5 +1,6 @@
 import ast
 import ctypes
+import ctypes.util
 import json
 import math
 import operator
@@ -88,6 +89,8 @@ class _IOSBridge:
         self._msg_insets = None
         self._msg_rect = None
         self._impact_generator = None
+        self._pyobjus_generator = None
+        self._audio_play_sound = None
 
     def _ensure_init(self):
         if self._initialized:
@@ -95,8 +98,44 @@ class _IOSBridge:
         self._initialized = True
         if platform != "ios":
             return False
+
+        # Optional AudioToolbox fallback for iOS Taptic Engine (1519 = light peek).
         try:
-            objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+            for lib_path in (
+                None,
+                "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox",
+            ):
+                try:
+                    at = ctypes.CDLL(lib_path)
+                    fn = getattr(at, "AudioServicesPlaySystemSound", None)
+                    if fn is not None:
+                        fn.argtypes = [ctypes.c_uint32]
+                        fn.restype = None
+                        self._audio_play_sound = fn
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        try:
+            objc = None
+            for candidate in (
+                None,
+                ctypes.util.find_library("objc"),
+                "/usr/lib/libobjc.A.dylib",
+            ):
+                if candidate is None or isinstance(candidate, str):
+                    try:
+                        lib = ctypes.CDLL(candidate)
+                        if hasattr(lib, "objc_getClass") and hasattr(lib, "objc_msgSend"):
+                            objc = lib
+                            break
+                    except Exception:
+                        continue
+            if objc is None:
+                return False
+
             objc.objc_getClass.argtypes = [ctypes.c_char_p]
             objc.objc_getClass.restype = ctypes.c_void_p
             objc.sel_registerName.argtypes = [ctypes.c_char_p]
@@ -136,25 +175,50 @@ class _IOSBridge:
         return self._objc.sel_registerName(name)
 
     def trigger_impact(self):
-        if not self._ensure_init():
+        if platform != "ios":
             return
-        try:
-            if not self._impact_generator:
-                cls = self._objc.objc_getClass(b"UIImpactFeedbackGenerator")
-                if not cls:
-                    return
-                alloc = self._msg_id(cls, self._sel(b"alloc"))
-                # UIImpactFeedbackStyleLight = 0
-                gen = self._msg_id_long(alloc, self._sel(b"initWithStyle:"), 0)
-                if not gen:
-                    return
-                self._msg_void(gen, self._sel(b"retain"))
-                self._impact_generator = gen
 
-            self._msg_void(self._impact_generator, self._sel(b"prepare"))
-            self._msg_void(self._impact_generator, self._sel(b"impactOccurred"))
+        # Path 1: pyobjus if bundled in the kivy-ios build.
+        try:
+            if self._pyobjus_generator is None:
+                from pyobjus import autoclass  # type: ignore
+
+                cls = autoclass("UIImpactFeedbackGenerator")
+                # UIImpactFeedbackStyleMedium = 1
+                self._pyobjus_generator = cls.alloc().initWithStyle_(1)
+            if self._pyobjus_generator:
+                self._pyobjus_generator.prepare()
+                self._pyobjus_generator.impactOccurred()
+                return
         except Exception:
-            pass
+            self._pyobjus_generator = False
+
+        # Path 2: ctypes Objective-C runtime bridge.
+        if self._ensure_init():
+            try:
+                if not self._impact_generator:
+                    cls = self._objc.objc_getClass(b"UIImpactFeedbackGenerator")
+                    if cls:
+                        alloc = self._msg_id(cls, self._sel(b"alloc"))
+                        # UIImpactFeedbackStyleMedium = 1
+                        gen = self._msg_id_long(alloc, self._sel(b"initWithStyle:"), 1)
+                        if gen:
+                            self._msg_void(gen, self._sel(b"retain"))
+                            self._impact_generator = gen
+
+                if self._impact_generator:
+                    self._msg_void(self._impact_generator, self._sel(b"prepare"))
+                    self._msg_void(self._impact_generator, self._sel(b"impactOccurred"))
+                    return
+            except Exception:
+                pass
+
+        # Path 3: AudioToolbox Taptic Engine system sound fallback.
+        if self._audio_play_sound is not None:
+            try:
+                self._audio_play_sound(1519)
+            except Exception:
+                pass
 
     def _get_key_window(self):
         ui_app_cls = self._objc.objc_getClass(b"UIApplication")
@@ -1525,6 +1589,7 @@ class CalculatorApp(App):
             background_color=(0, 0, 0, 0),
             overlay_color=(0, 0, 0, 0.55),
         )
+        self.history_view.bind(on_touch_down=self._on_history_view_touch_down)
 
         content = BoxLayout(orientation="vertical", padding=dp(14), spacing=dp(8))
         add_rounded_bg(content, PANEL, dp(22))
@@ -1563,6 +1628,13 @@ class CalculatorApp(App):
         content.add_widget(header)
         content.add_widget(scroll)
         self.history_view.add_widget(content)
+
+    def _on_history_view_touch_down(self, instance, touch):
+        if not instance.collide_point(*touch.pos):
+            if self.history_view not in self._panel_close_events:
+                self.close_history()
+            return True
+        return False
 
     def open_history(self, *args):
         if self.converter_view.parent:
