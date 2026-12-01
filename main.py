@@ -755,7 +755,7 @@ class CalculatorApp(App):
 
         self.expression_label = TextInput(
             text="",
-            readonly=False,
+            readonly=True,
             multiline=False,
             halign="right",
             background_normal="",
